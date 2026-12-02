@@ -11,5 +11,8 @@ echo.
 echo [%date% %time%] Starting agent...
 node agent.js
 echo [%date% %time%] Agent exited with code %errorlevel%. Restarting in 5s...
-timeout /t 5 /nobreak >nul
+REM Use ping rather than `timeout`: timeout needs a real console stdin and
+REM aborts with "Input redirection is not supported" when it does not have
+REM one, which would silently break this restart loop. ping always works.
+ping -n 6 127.0.0.1 >nul 2>&1
 goto loop
