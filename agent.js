@@ -1,8 +1,35 @@
-// v2.1.0 — agent keep-alive + separate agent/scraper status tracking
+// v3.0.0 - self-healing agent.
+//
+// Fixes three defects from v2.1.0:
+//   1. `cmd /k` wrapper leaked one orphan terminal window per start.
+//      Electron is now spawned directly, so there is no cmd window at all.
+//   2. Stop killed the Electron PID but not the cmd parent, so orphans
+//      survived every stop. A sweep now clears anything matching our tag.
+//   3. Nothing restarted a dead or wedged scraper. A supervisor loop now
+//      does both, driven by desired state persisted to disk.
+//
+// Behaviour added:
+//   - Desired state ('running' / 'stopped') persists to .agent-state.json,
+//     so an agent restart or a reboot restores the scraper automatically.
+//     No dashboard click needed after a reboot.
+//   - Crash recovery: if the scraper process dies while desired=running,
+//     the supervisor relaunches it within SUPERVISE_INTERVAL_MS.
+//   - Stuck watchdog: modules/heartbeat.js touches .scraper-heartbeat on
+//     every heartbeat (whether or not the brain POST succeeds). If that
+//     file goes stale past STUCK_AFTER_MS while the process is still
+//     alive, the scraper is wedged, so we kill and relaunch it. This works
+//     even when the brain is unreachable.
+//   - Circuit breaker: at most MAX_RESTARTS_PER_HOUR automatic restarts,
+//     so a persistent failure does not become a restart loop.
+//
+// Unchanged on purpose: the HTTP endpoints (/status, /start-bot, /stop-bot),
+// the socket command contract, agent keep-alive, and registration.
+
 const express = require('express');
 const cors = require('cors');
 const { spawn, exec } = require('child_process');
 const path = require('path');
+const fs = require('fs');
 const dotenv = require('dotenv');
 const axios = require('axios');
 const https = require('https');
@@ -15,133 +42,298 @@ app.use(express.json());
 
 dotenv.config({ path: path.join(__dirname, '.env') });
 
-const BOT_TAG = 'ec2-t2micro-scraper-bot';
-const BOT_ID = process.env.BOT_ID || 'unknown-bot';
-const BAT_PATH = path.join(__dirname, 'start-bot.bat');
+const BOT_TAG      = 'ec2-t2micro-scraper-bot';
+const BOT_ID       = process.env.BOT_ID || 'unknown-bot';
+const WINDOW_TITLE = 'UPWORK_SCRAPER_BOT_WINDOW';
+const STATE_FILE   = path.join(__dirname, '.agent-state.json');
+const HB_FILE      = path.join(__dirname, '.scraper-heartbeat');
 
-let botWindowPid = null;
+// Tunables (override in .env if needed)
+const SUPERVISE_INTERVAL_MS = Number(process.env.SUPERVISE_INTERVAL_MS || 30 * 1000);
+const STUCK_AFTER_MS        = Number(process.env.STUCK_AFTER_MS        || 20 * 60 * 1000);
+const START_GRACE_MS        = Number(process.env.START_GRACE_MS        || 3 * 60 * 1000);
+const MAX_RESTARTS_PER_HOUR = Number(process.env.MAX_RESTARTS_PER_HOUR || 6);
 
-// socketRef lets the polling fallback check socket.connected without a closure issue
+let botWindowPid  = null;
+let lastStartedAt = 0;
+let restartStamps = [];
+let superviseBusy = false;
+
 const socketRef = { current: null };
 
 const PORT = 4001;
-app.listen(PORT, () => {
-  log(`🤖 Bot agent listening at http://localhost:${PORT}`);
+app.listen(PORT, async () => {
+  log(`Bot agent v3.0.0 listening at http://localhost:${PORT}`);
   registerWithDashboard();
   socketRef.current = startBrainSocket();
   startCommandPolling(socketRef);
   startAgentKeepAlive();
+  await adoptExistingScraper();
+  startSupervisor();
 });
 
-// ✅ Check if a PID is still alive
+// -- Desired-state persistence -----------------------------------------------
+
+function readDesired() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')).desired || 'stopped';
+  } catch {
+    return 'stopped';
+  }
+}
+
+function writeDesired(desired) {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ desired, at: new Date().toISOString() }, null, 2));
+    log(`[State] desired=${desired}`);
+  } catch (err) {
+    log('[State] write failed:', err.message);
+  }
+}
+
+// -- Process helpers ---------------------------------------------------------
+
 function isPidAlive(pid) {
   return new Promise((resolve) => {
-    exec(`tasklist /FI "PID eq ${pid}"`, (err, stdout) => {
-      if (err || !stdout.includes(`${pid}`)) {
-        resolve(false);
-      } else {
-        resolve(true);
-      }
+    if (!pid) return resolve(false);
+    exec(`tasklist /FI "PID eq ${pid}" /NH`, { timeout: 15000 }, (err, stdout) => {
+      if (err) return resolve(false);
+      resolve(String(stdout).includes(String(pid)));
     });
   });
 }
 
-app.get('/status', async (req, res) => {
+async function isScraperRunning() {
+  if (!botWindowPid) return false;
+  const alive = await isPidAlive(botWindowPid);
+  if (!alive) botWindowPid = null;
+  return alive;
+}
+
+// Resolve the real electron.exe. Requiring 'electron' from plain Node returns
+// the path to the binary, which is exactly what we want. Falls back to the
+// known location inside node_modules.
+function electronExe() {
   try {
-    if (botWindowPid) {
-      const alive = await isPidAlive(botWindowPid);
-      if (!alive) botWindowPid = null;
+    const p = require('electron');
+    if (typeof p === 'string' && fs.existsSync(p)) return p;
+  } catch { /* fall through */ }
+  const fallback = path.join(__dirname, 'node_modules', 'electron', 'dist', 'electron.exe');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+function run(cmd) {
+  return new Promise((resolve) => exec(cmd, { timeout: 20000 }, () => resolve()));
+}
+
+// Kill anything left over from previous runs: our tagged Electron processes
+// plus any stray titled cmd window from the old v2 launcher.
+async function sweepOrphans() {
+  await run(`taskkill /F /T /FI "WINDOWTITLE eq ${WINDOW_TITLE}"`);
+  await run(`wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" call terminate`);
+}
+
+// Find a tagged Electron already running (agent was restarted under it).
+function findExistingScraperPid() {
+  return new Promise((resolve) => {
+    exec(
+      `wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" get ProcessId`,
+      { timeout: 20000 },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        const m = String(stdout || '').match(/\d+/g);
+        resolve(m && m.length ? parseInt(m[0], 10) : null);
+      }
+    );
+  });
+}
+
+// On agent boot, reattach to a scraper that is already running rather than
+// spawning a duplicate.
+async function adoptExistingScraper() {
+  const existing = await findExistingScraperPid();
+  if (existing) {
+    botWindowPid  = existing;
+    lastStartedAt = Date.now();
+    log(`[Adopt] Reattached to existing scraper pid=${existing}`);
+  }
+  log(`[Boot] desired=${readDesired()} scraperPid=${botWindowPid || 'none'}`);
+}
+
+// -- Heartbeat freshness -----------------------------------------------------
+
+function touchHeartbeat() {
+  try { fs.writeFileSync(HB_FILE, String(Date.now())); } catch { /* ignore */ }
+}
+
+function heartbeatAgeMs() {
+  try { return Date.now() - fs.statSync(HB_FILE).mtimeMs; } catch { return Infinity; }
+}
+
+// -- Start / stop ------------------------------------------------------------
+
+async function startScraper(reason = 'manual') {
+  if (await isScraperRunning()) {
+    log('[Start] Already running, ignoring');
+    return { ok: true, already: true, pid: botWindowPid };
+  }
+
+  await sweepOrphans();
+
+  const exe = electronExe();
+  if (!exe) {
+    log('[Start] electron.exe not found. Run `npm install` in the scraper folder.');
+    return { ok: false, error: 'electron-not-found' };
+  }
+
+  // Reset freshness so the watchdog grace window starts clean.
+  touchHeartbeat();
+
+  const child = spawn(exe, ['.', `--bot-tag=${BOT_TAG}`], {
+    cwd: __dirname,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false, // the window must be on the interactive desktop for AHK
+  });
+  child.unref();
+
+  botWindowPid  = child.pid;
+  lastStartedAt = Date.now();
+  log(`[Start] Electron spawned pid=${botWindowPid} reason=${reason}`);
+  return { ok: true, pid: botWindowPid };
+}
+
+async function stopScraper(socket, reason = 'manual') {
+  const pid = botWindowPid;
+  log(`[Stop] Stopping scraper pid=${pid || 'unknown'} reason=${reason}`);
+
+  if (pid) await run(`taskkill /PID ${pid} /T /F`);
+  await sweepOrphans();
+  botWindowPid = null;
+
+  if (socket) {
+    socket.emit('agent:command_result', { botId: BOT_ID, command: 'stop', success: true });
+  }
+  return { ok: true };
+}
+
+// -- Supervisor --------------------------------------------------------------
+
+function canRestart() {
+  const hourAgo = Date.now() - 3600 * 1000;
+  restartStamps = restartStamps.filter((t) => t > hourAgo);
+  return restartStamps.length < MAX_RESTARTS_PER_HOUR;
+}
+
+function noteRestart() { restartStamps.push(Date.now()); }
+
+async function superviseTick() {
+  if (superviseBusy) return;
+  superviseBusy = true;
+  try {
+    if (readDesired() !== 'running') return;
+
+    const running = await isScraperRunning();
+
+    // Case 1: process is gone but it should be running.
+    if (!running) {
+      if (!canRestart()) {
+        log(`[Supervisor] Circuit breaker open (${restartStamps.length} restarts this hour). Holding.`);
+        return;
+      }
+      log('[Supervisor] Scraper not running while desired=running. Starting.');
+      noteRestart();
+      await startScraper('crash-recovery');
+      return;
     }
 
-    let currentStatus = botWindowPid ? 'running' : 'stopped';
-    log(`Bot Status : `, currentStatus);
+    // Case 2: process is alive but the loop has stopped making progress.
+    if (Date.now() - lastStartedAt < START_GRACE_MS) return; // still booting
+    const age = heartbeatAgeMs();
+    if (age > STUCK_AFTER_MS) {
+      if (!canRestart()) {
+        log(`[Supervisor] Wedged but circuit breaker open (${restartStamps.length} restarts this hour). Holding.`);
+        return;
+      }
+      log(`[Supervisor] Heartbeat stale ${Math.round(age / 1000)}s. Scraper wedged, restarting.`);
+      noteRestart();
+      await stopScraper(socketRef.current, 'stuck-watchdog');
+      await new Promise((r) => setTimeout(r, 3000));
+      await startScraper('stuck-watchdog');
+    }
+  } catch (err) {
+    log('[Supervisor] Tick error:', err.message);
+  } finally {
+    superviseBusy = false;
+  }
+}
 
+function startSupervisor() {
+  log(`[Supervisor] Active. interval=${SUPERVISE_INTERVAL_MS}ms stuckAfter=${STUCK_AFTER_MS}ms maxRestarts/h=${MAX_RESTARTS_PER_HOUR}`);
+  setInterval(superviseTick, SUPERVISE_INTERVAL_MS);
+  setTimeout(superviseTick, 5000); // first check shortly after boot
+}
+
+// -- HTTP endpoints (contract unchanged) -------------------------------------
+
+app.get('/status', async (req, res) => {
+  try {
+    const running = await isScraperRunning();
     return res.status(200).json({
       success: true,
       message: 'Bot status fetched',
-      data: {
-        status: currentStatus,
-        pid: botWindowPid || null
-      }
+      data: { status: running ? 'running' : 'stopped', pid: botWindowPid || null },
     });
   } catch (err) {
     console.error('[Agent /status Error]', err.message);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to fetch bot status',
-      data: null
-    });
+    return res.status(500).json({ success: false, message: 'Failed to fetch bot status', data: null });
   }
 });
 
 app.post('/start-bot', async (req, res) => {
   try {
-    await executeStart();
-    return res.json({ success: true, message: '✅ Bot start initiated', data: {} });
+    writeDesired('running');
+    const r = await startScraper('dashboard');
+    return res.json({ success: r.ok, message: r.ok ? 'Bot start initiated' : 'Bot start failed', data: r });
   } catch (error) {
-    console.error('[❌ BOT START ERROR]', error.message);
+    console.error('[BOT START ERROR]', error.message);
     return res.status(500).json({ success: false, message: 'Bot start failed', error: error.message });
   }
 });
 
-// ✅ Stop Bot
-app.post('/stop-bot', (req, res) => {
-  executeStop(socketRef.current);
-  return res.status(200).json({ success: true, message: '✅ Stop command executed', data: null });
+app.post('/stop-bot', async (req, res) => {
+  writeDesired('stopped');
+  await stopScraper(socketRef.current, 'dashboard');
+  return res.status(200).json({ success: true, message: 'Stop command executed', data: null });
 });
 
-// ── Shared start/stop execution (used by both socket and HTTP endpoints) ──────
-
-async function executeStart() {
-  if (botWindowPid) {
-    const alive = await isPidAlive(botWindowPid);
-    if (alive) { log('[Agent] Bot already running, ignoring start'); return; }
-    botWindowPid = null;
-  }
-  spawn('cmd.exe', ['/c', 'start', '"UPWORK_SCRAPER_BOT_WINDOW"', 'cmd', '/k', BAT_PATH], {
-    detached: true, stdio: 'ignore', shell: true,
-  }).unref();
-  log('[Agent] Bot start command executed');
-  // Capture PID so stop can use taskkill /PID reliably
-  setTimeout(() => {
-    const wmicCommand = `wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" get ProcessId`;
-    exec(wmicCommand, (err, stdout) => {
-      if (err) { log('[Agent] PID detection error:', err.message); return; }
-      const match = stdout.match(/(\d+)/g);
-      if (match && match.length > 0) {
-        botWindowPid = parseInt(match[0]);
-        log(`[Agent] Bot PID captured: ${botWindowPid}`);
-      } else {
-        log('[Agent] Bot started but PID not found via wmic');
-      }
-    });
-  }, 2500);
-}
-
-function executeStop(socket) {
-  const killCmd = botWindowPid
-    ? `taskkill /PID ${botWindowPid} /T /F`
-    : `taskkill /FI "WINDOWTITLE eq UPWORK_SCRAPER_BOT_WINDOW" /T /F`;
-  exec(killCmd, (err) => {
-    if (err) {
-      log('[Agent] Stop error:', err.message);
-      if (socket) socket.emit('agent:command_result', { botId: BOT_ID, command: 'stop', success: false });
-    } else {
-      log('[Agent] Bot stopped');
-      if (socket) socket.emit('agent:command_result', { botId: BOT_ID, command: 'stop', success: true });
-    }
+// Diagnostics: shows everything the supervisor is reasoning about.
+app.get('/health', async (req, res) => {
+  const running = await isScraperRunning();
+  const age = heartbeatAgeMs();
+  return res.status(200).json({
+    success: true,
+    data: {
+      agentVersion: '3.0.0',
+      desired: readDesired(),
+      scraperRunning: running,
+      scraperPid: botWindowPid || null,
+      heartbeatAgeSeconds: age === Infinity ? null : Math.round(age / 1000),
+      stuckAfterSeconds: Math.round(STUCK_AFTER_MS / 1000),
+      secondsSinceStart: lastStartedAt ? Math.round((Date.now() - lastStartedAt) / 1000) : null,
+      autoRestartsLastHour: restartStamps.filter((t) => t > Date.now() - 3600000).length,
+      maxRestartsPerHour: MAX_RESTARTS_PER_HOUR,
+      socketConnected: !!socketRef.current?.connected,
+    },
   });
-  botWindowPid = null;
-}
+});
 
-// ── Socket.IO connection to brain ─────────────────────────────────────────────
-// Primary channel for receiving commands (instant delivery).
-// Falls back to HTTP polling if socket is disconnected.
+// -- Socket.IO connection to brain -------------------------------------------
+
 function startBrainSocket() {
   const BRAIN_URL = process.env.BRAIN_BASE_URL;
-  if (!BRAIN_URL) { log('[Socket] BRAIN_BASE_URL not set — skipping socket'); return null; }
+  if (!BRAIN_URL) { log('[Socket] BRAIN_BASE_URL not set, skipping socket'); return null; }
 
-  // Derive the socket origin (strip the /up-bot-brain-api path if present)
   const socketOrigin = BRAIN_URL.replace(/\/up-bot-brain-api\/?$/, '');
 
   const socket = ioClient(socketOrigin, {
@@ -161,9 +353,11 @@ function startBrainSocket() {
   socket.on('bot:command', async ({ command }) => {
     log(`[Socket] Received command: ${command}`);
     if (command === 'start') {
-      await executeStart();
+      writeDesired('running');
+      await startScraper('socket');
     } else if (command === 'stop') {
-      executeStop(socket);
+      writeDesired('stopped');
+      await stopScraper(socket, 'socket');
     }
   });
 
@@ -173,17 +367,14 @@ function startBrainSocket() {
   return socket;
 }
 
-// ── HTTP polling fallback ─────────────────────────────────────────────────────
-// Polls brain every 5s. Handles the rare case where the socket is temporarily
-// disconnected and a command was queued in the DB during that window.
+// -- HTTP polling fallback ----------------------------------------------------
+
 function startCommandPolling(socketRef) {
   const POLL_INTERVAL = 5000;
   const botId = process.env.BOT_ID;
 
   setInterval(async () => {
-    // Skip poll while socket is connected — socket already handles commands instantly
     if (socketRef.current?.connected) return;
-
     try {
       const res = await axios.get(
         `${process.env.BRAIN_BASE_URL}/bots/poll-command/${botId}`,
@@ -192,21 +383,23 @@ function startCommandPolling(socketRef) {
       const command = res.data?.data?.command;
       if (command === 'start') {
         log('[Agent:Poll] Received start command');
-        await executeStart();
+        writeDesired('running');
+        await startScraper('poll');
       } else if (command === 'stop') {
         log('[Agent:Poll] Received stop command');
-        executeStop(null);
+        writeDesired('stopped');
+        await stopScraper(null, 'poll');
       }
     } catch (err) {
-      if (err.code !== 'ECONNREFUSED' && err.code !== 'ETIMEDOUT' && err.code !== 'ECONNRESET') {
+      if (!['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET'].includes(err.code)) {
         log('[Agent:Poll] Error:', err.message);
       }
     }
   }, POLL_INTERVAL);
 }
 
-// 🔁 Agent keep-alive ping — runs every 30s, independent of scraper heartbeats.
-// This lets the brain distinguish "agent up but scraper stopped" vs "EC2 down".
+// -- Agent keep-alive ---------------------------------------------------------
+
 function startAgentKeepAlive() {
   const botId = process.env.BOT_ID;
   const brainUrl = process.env.BRAIN_BASE_URL;
@@ -216,44 +409,37 @@ function startAgentKeepAlive() {
     try {
       await axios.post(`${brainUrl}/bots/agent-heartbeat`, { botId }, { timeout: 4000 });
     } catch (err) {
-      if (err.code !== 'ECONNREFUSED' && err.code !== 'ETIMEDOUT' && err.code !== 'ECONNRESET') {
+      if (!['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET'].includes(err.code)) {
         log('[Agent:KeepAlive] Error:', err.message);
       }
     }
   };
 
-  // Fire immediately on start, then every 30s
   ping();
   setInterval(ping, 30000);
 }
 
-// 🔁 Register bot with dashboard (on start only);;
+// -- Registration -------------------------------------------------------------
+
 async function registerWithDashboard() {
-  const port = PORT;
   const ip = await getPublicIP();
-
   try {
-
-    const finalURL = `${process.env.BRAIN_BASE_URL}/bots/register`
-
-    const res = await axios.post(finalURL, {
+    const res = await axios.post(`${process.env.BRAIN_BASE_URL}/bots/register`, {
       botId: process.env.BOT_ID,
       ip,
-      port,
+      port: PORT,
     });
-
-    log('[🔗 Bot Registered] ', res.data);
+    log('[Bot Registered]', res.data);
   } catch (err) {
-    console.error('[❌ Registration Failed]', err.message);
+    console.error('[Registration Failed]', err.message);
   }
 }
 
-// 🌐 Get public IP
 function getPublicIP() {
   return new Promise((resolve) => {
     https.get('https://api.ipify.org', (res) => {
       let data = '';
-      res.on('data', chunk => (data += chunk));
+      res.on('data', (chunk) => (data += chunk));
       res.on('end', () => resolve(data.trim()));
     }).on('error', (err) => {
       console.error('[IP Fetch Error]', err.message);
@@ -261,3 +447,8 @@ function getPublicIP() {
     });
   });
 }
+
+// Keep the process alive through unexpected errors. Task Scheduler and the
+// wrapper .bat both restart the agent, but staying up is better than churning.
+process.on('uncaughtException',  (err) => log('[Agent] uncaughtException:', err.message));
+process.on('unhandledRejection', (err) => log('[Agent] unhandledRejection:', err?.message || err));
