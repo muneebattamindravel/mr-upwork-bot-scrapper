@@ -58,6 +58,7 @@ let botWindowPid  = null;
 let lastStartedAt = 0;
 let restartStamps = [];
 let superviseBusy = false;
+let superviseTicks  = 0;
 
 const socketRef = { current: null };
 
@@ -133,16 +134,42 @@ async function sweepOrphans() {
   await run(`wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" call terminate`);
 }
 
-// Find a tagged Electron already running (agent was restarted under it).
+// Find the MAIN tagged Electron process already running (the agent was
+// restarted while a scraper was up).
+//
+// Electron is multi-process: the main process plus renderer, GPU and utility
+// helpers ALL inherit `--bot-tag` in their command line. Grabbing the first
+// PID wmic returns can therefore adopt a short-lived helper, and when that
+// helper exits the supervisor wrongly concludes the scraper died and
+// restarts it. Helpers are distinguished by carrying `--type=` (for example
+// `--type=renderer`), so the main process is the one WITHOUT it.
 function findExistingScraperPid() {
   return new Promise((resolve) => {
     exec(
-      `wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" get ProcessId`,
-      { timeout: 20000 },
+      `wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" get ProcessId,CommandLine /format:list`,
+      { timeout: 20000, maxBuffer: 1024 * 1024 },
       (err, stdout) => {
         if (err) return resolve(null);
-        const m = String(stdout || '').match(/\d+/g);
-        resolve(m && m.length ? parseInt(m[0], 10) : null);
+
+        // /format:list emits repeated "CommandLine=...\nProcessId=...\n" blocks
+        const text = String(stdout || '').replace(/\r/g, '');
+        const blocks = text.split(/\n\s*\n/);
+        const candidates = [];
+
+        for (const block of blocks) {
+          const cmdMatch = block.match(/CommandLine=(.*)/);
+          const pidMatch = block.match(/ProcessId=(\d+)/);
+          if (!pidMatch) continue;
+          const pid = parseInt(pidMatch[1], 10);
+          const cmd = cmdMatch ? cmdMatch[1] : '';
+          if (!cmd.includes(`--bot-tag=${BOT_TAG}`)) continue;
+          candidates.push({ pid, isHelper: /--type=/.test(cmd) });
+        }
+
+        const main = candidates.find((c) => !c.isHelper);
+        if (main) return resolve(main.pid);
+        // No clear main process found; do not adopt a helper.
+        resolve(null);
       }
     );
   });
@@ -234,6 +261,14 @@ async function superviseTick() {
     if (readDesired() !== 'running') return;
 
     const running = await isScraperRunning();
+
+    // Periodic health line (roughly every 5 min) so the agent console shows
+    // at a glance that the loop is alive and making progress.
+    if (superviseTicks++ % 10 === 0) {
+      const ageMs = heartbeatAgeMs();
+      const ageTxt = ageMs === Infinity ? 'never' : `${Math.round(ageMs / 1000)}s ago`;
+      log(`[Supervisor] ok | scraper=${running ? `pid ${botWindowPid}` : 'DOWN'} | last progress ${ageTxt} | restarts/h ${restartStamps.filter((t) => t > Date.now() - 3600000).length}/${MAX_RESTARTS_PER_HOUR}`);
+    }
 
     // Case 1: process is gone but it should be running.
     if (!running) {
@@ -407,7 +442,7 @@ function startAgentKeepAlive() {
 
   const ping = async () => {
     try {
-      await axios.post(`${brainUrl}/bots/agent-heartbeat`, { botId }, { timeout: 4000 });
+      await axios.post(`${brainUrl}/bots/agent-heartbeat`, { botId }, { timeout: 15000 });
     } catch (err) {
       if (!['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET'].includes(err.code)) {
         log('[Agent:KeepAlive] Error:', err.message);
