@@ -19,10 +19,28 @@ function execJS(win, code, timeout = 4000) {
 
 const IS_CHALLENGE_JS = `
   (() => {
+    const t = (document.body && document.body.innerText) || '';
     const titleCheck = document.title.toLowerCase().includes("just a moment");
     const formCheck  = !!document.querySelector('form[action*="cdn-cgi/challenge-platform"]');
-    const textCheck  = document.body && document.body.innerText.includes("Checking your browser");
-    return titleCheck || formCheck || textCheck;
+    const textCheck  = t.includes("Checking your browser");
+    // Interactive Turnstile variant seen in production: a literal button
+    // reading "Verify you are human" rather than an auto-passing checkbox.
+    const verifyCheck = t.includes("Verify you are human");
+    const rayCheck   = t.includes("Cloudflare Ray ID") && titleCheck;
+    return titleCheck || formCheck || textCheck || verifyCheck || rayCheck;
+  })();
+`;
+
+// The interactive variant renders a real in-page button, not an iframe, so
+// the widget finder below misses it. Locate it directly when present.
+const FIND_VERIFY_BUTTON_JS = `
+  (() => {
+    const els = Array.from(document.querySelectorAll('button, input[type="button"], input[type="submit"], a, div[role="button"]'));
+    const el = els.find(e => ((e.innerText || e.value || '') + '').trim().toLowerCase().startsWith('verify you are human'));
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return null;
+    return { left: r.left, top: r.top, width: r.width, height: r.height, kind: 'button' };
   })();
 `;
 
@@ -58,7 +76,11 @@ async function waitForWidget(win, maxWaitMs) {
   const deadline = Date.now() + maxWaitMs;
   let attempt = 0;
   while (Date.now() < deadline) {
-    const rect = await execJS(win, FIND_WIDGET_JS, 4000).catch(() => null);
+    let rect = await execJS(win, FIND_WIDGET_JS, 4000).catch(() => null);
+    if (!rect) {
+      rect = await execJS(win, FIND_VERIFY_BUTTON_JS, 4000).catch(() => null);
+      if (rect) log('[Cloudflare] Interactive "Verify you are human" button found');
+    }
     if (rect) {
       log(`[Cloudflare] Widget ready after ${attempt} poll(s): ${Math.round(rect.width)}x${Math.round(rect.height)} at (${Math.round(rect.left)},${Math.round(rect.top)})`);
       return rect;
@@ -78,7 +100,11 @@ function widgetRectToScreenPoint(win, rect) {
     const content = win.getContentBounds();           // content origin on screen
     const zoom = win.webContents.getZoomFactor?.() || 1;
 
-    const offsetX = Math.min(34, Math.max(20, rect.width * 0.11));
+    // Turnstile checkbox sits near the left edge; a plain button is clicked
+    // in the middle.
+    const offsetX = rect.kind === 'button'
+      ? rect.width / 2
+      : Math.min(34, Math.max(20, rect.width * 0.11));
     const pageX = rect.left + offsetX;
     const pageY = rect.top + rect.height / 2;
 

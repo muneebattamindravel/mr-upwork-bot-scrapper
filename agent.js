@@ -53,12 +53,15 @@ const SUPERVISE_INTERVAL_MS = Number(process.env.SUPERVISE_INTERVAL_MS || 30 * 1
 const STUCK_AFTER_MS        = Number(process.env.STUCK_AFTER_MS        || 20 * 60 * 1000);
 const START_GRACE_MS        = Number(process.env.START_GRACE_MS        || 3 * 60 * 1000);
 const MAX_RESTARTS_PER_HOUR = Number(process.env.MAX_RESTARTS_PER_HOUR || 6);
+// When the breaker is open, still retry this often rather than never.
+const BREAKER_RETRY_MS      = Number(process.env.BREAKER_RETRY_MS      || 10 * 60 * 1000);
 
 let botWindowPid  = null;
 let lastStartedAt = 0;
 let restartStamps = [];
 let superviseBusy = false;
 let superviseTicks  = 0;
+let lastBreakerRetryAt = 0;
 
 const socketRef = { current: null };
 
@@ -94,21 +97,50 @@ function writeDesired(desired) {
 
 // -- Process helpers ---------------------------------------------------------
 
+// Returns true (alive), false (definitively gone), or null (UNKNOWN).
+// Null matters: under load `tasklist` can time out, and treating that as
+// "dead" makes the supervisor kill a perfectly healthy scraper. Observed in
+// production as `scraper=DOWN | last progress 14s ago`, which is impossible.
 function isPidAlive(pid) {
   return new Promise((resolve) => {
     if (!pid) return resolve(false);
     exec(`tasklist /FI "PID eq ${pid}" /NH`, { timeout: 15000 }, (err, stdout) => {
-      if (err) return resolve(false);
-      resolve(String(stdout).includes(String(pid)));
+      if (err) return resolve(null);                 // unknown, NOT dead
+      const out = String(stdout || '');
+      if (out.includes(String(pid))) return resolve(true);
+      // Only trust a negative when tasklist actually answered.
+      if (/No tasks|INFO:/i.test(out)) return resolve(false);
+      resolve(null);
     });
   });
 }
 
+// Declares the scraper down only when BOTH the tracked PID is definitively
+// gone AND no tagged main Electron exists. A restart is destructive, so we
+// require positive evidence of death, never mere uncertainty.
 async function isScraperRunning() {
-  if (!botWindowPid) return false;
-  const alive = await isPidAlive(botWindowPid);
-  if (!alive) botWindowPid = null;
-  return alive;
+  if (botWindowPid) {
+    const alive = await isPidAlive(botWindowPid);
+    if (alive === true) return true;
+    if (alive === null) {
+      log('[Supervisor] PID check inconclusive, assuming alive (will not restart)');
+      return true;                                   // fail safe
+    }
+  }
+
+  // PID looks gone. Before acting, check whether a tagged Electron is still
+  // running under a different PID (helper exited, main re-exec'd, etc).
+  const existing = await findExistingScraperPid();
+  if (existing) {
+    if (existing !== botWindowPid) {
+      log(`[Supervisor] Re-adopting live scraper pid=${existing}`);
+    }
+    botWindowPid = existing;
+    return true;
+  }
+
+  botWindowPid = null;
+  return false;
 }
 
 // Resolve the real electron.exe. Requiring 'electron' from plain Node returns
@@ -246,10 +278,22 @@ async function stopScraper(socket, reason = 'manual') {
 
 // -- Supervisor --------------------------------------------------------------
 
+// The breaker limits thrash, but it must never mean "give up forever": that
+// leaves the bot dead until someone opens VNC, which is the whole thing we
+// are trying to eliminate. Once the budget is spent we fall back to a slow
+// retry (BREAKER_RETRY_MS) instead of holding indefinitely.
 function canRestart() {
   const hourAgo = Date.now() - 3600 * 1000;
   restartStamps = restartStamps.filter((t) => t > hourAgo);
-  return restartStamps.length < MAX_RESTARTS_PER_HOUR;
+  if (restartStamps.length < MAX_RESTARTS_PER_HOUR) return true;
+
+  const since = Date.now() - (lastBreakerRetryAt || 0);
+  if (since >= BREAKER_RETRY_MS) {
+    lastBreakerRetryAt = Date.now();
+    log(`[Supervisor] Breaker open, but attempting a slow retry (every ${Math.round(BREAKER_RETRY_MS / 60000)}m)`);
+    return true;
+  }
+  return false;
 }
 
 function noteRestart() { restartStamps.push(Date.now()); }
@@ -267,7 +311,7 @@ async function superviseTick() {
     if (superviseTicks++ % 10 === 0) {
       const ageMs = heartbeatAgeMs();
       const ageTxt = ageMs === Infinity ? 'never' : `${Math.round(ageMs / 1000)}s ago`;
-      log(`[Supervisor] ok | scraper=${running ? `pid ${botWindowPid}` : 'DOWN'} | last progress ${ageTxt} | restarts/h ${restartStamps.filter((t) => t > Date.now() - 3600000).length}/${MAX_RESTARTS_PER_HOUR}`);
+      log(`[Supervisor] ${running ? 'ok' : 'SCRAPER DOWN'} | scraper=${running ? `pid ${botWindowPid}` : 'DOWN'} | last progress ${ageTxt} | restarts/h ${restartStamps.filter((t) => t > Date.now() - 3600000).length}/${MAX_RESTARTS_PER_HOUR}`);
     }
 
     // Case 1: process is gone but it should be running.
