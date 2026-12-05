@@ -17,6 +17,41 @@ function execJS(win, code, timeout = 4000) {
   ]);
 }
 
+// Hard ceiling on a single Cloudflare challenge. If the challenge is not
+// cleared within this window (page never loaded, widget never rendered,
+// clicks rejected), we stop trying and kill this Electron process. The agent
+// supervisor sees it die and starts a clean one within ~30s, which gets a
+// fresh session and a fresh challenge.
+//
+// Without this the solver gave up after 3 attempts and let the cycle continue
+// against a broken page, which is how a cycle reached 6h41m against a 5m48s
+// average.
+const CF_HARD_TIMEOUT_MS = Number(process.env.CF_HARD_TIMEOUT_MS || 120000);
+
+// Exit so the agent restarts us. process.exit is the reliable hammer: if the
+// renderer or GPU is wedged, app.quit() can itself hang.
+let restartRequested = false;
+async function requestScraperRestart(reason, progress) {
+  if (restartRequested) return;
+  restartRequested = true;
+
+  log(`[Cloudflare] HARD TIMEOUT after ${Math.round(CF_HARD_TIMEOUT_MS / 1000)}s: ${reason}`);
+  log('[Cloudflare] Killing this Electron so the agent starts a clean one.');
+
+  await sendHeartbeat({
+    status: 'cloudflare_failed',
+    message: `Hard timeout (${reason}). Restarting scraper.`,
+    statsInc: { cloudflareFailures: 1 },
+    progress,
+  }).catch(() => {});
+
+  // Let the heartbeat flush, try a graceful quit, then force it.
+  setTimeout(() => {
+    try { require('electron').app.quit(); } catch { /* ignore */ }
+    setTimeout(() => process.exit(1), 2000);
+  }, 1000);
+}
+
 const IS_CHALLENGE_JS = `
   (() => {
     const t = (document.body && document.body.innerText) || '';
@@ -72,8 +107,9 @@ const FIND_WIDGET_JS = `
 `;
 
 // Poll the DOM until the widget is ready. Returns the rect, or null on timeout.
-async function waitForWidget(win, maxWaitMs) {
-  const deadline = Date.now() + maxWaitMs;
+async function waitForWidget(win, maxWaitMs, hardDeadline = null) {
+  let deadline = Date.now() + maxWaitMs;
+  if (hardDeadline) deadline = Math.min(deadline, hardDeadline);
   let attempt = 0;
   while (Date.now() < deadline) {
     let rect = await execJS(win, FIND_WIDGET_JS, 4000).catch(() => null);
@@ -121,8 +157,9 @@ function widgetRectToScreenPoint(win, rect) {
 // After clicking, poll for the challenge to clear instead of sleeping a fixed
 // amount. Returns true as soon as it is gone, so a fast solve is not padded
 // out, and a slow one gets the full budget.
-async function waitForChallengeCleared(win, maxWaitMs) {
-  const deadline = Date.now() + maxWaitMs;
+async function waitForChallengeCleared(win, maxWaitMs, hardDeadline = null) {
+  let deadline = Date.now() + maxWaitMs;
+  if (hardDeadline) deadline = Math.min(deadline, hardDeadline);
   while (Date.now() < deadline) {
     await wait(600);
     const still = await execJS(win, IS_CHALLENGE_JS, 4000).catch(() => true);
@@ -133,17 +170,26 @@ async function waitForChallengeCleared(win, maxWaitMs) {
 
 // progress: optional {queryIndex,queryTotal,queryName,jobIndex,jobTotal} passed
 //           through to heartbeat so dashboard progress bars stay visible.
-async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null) {
-  const MAX_ATTEMPTS = 3;
+async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null, hardDeadline = null) {
+  // 4 attempts, whose growing budgets total roughly 110s, so they fill the
+  // 2-minute ceiling instead of giving up at ~70s and restarting a solve that
+  // might still have succeeded. Each wait is itself capped by hardDeadline,
+  // so attempts can never overrun it.
+  const MAX_ATTEMPTS = Number(process.env.CF_MAX_ATTEMPTS || 4);
+
+  // Absolute wall-clock ceiling for this whole challenge, set on first entry
+  // and carried through the retries.
+  if (!hardDeadline) hardDeadline = Date.now() + CF_HARD_TIMEOUT_MS;
+
+  if (Date.now() >= hardDeadline) {
+    await requestScraperRestart('challenge not cleared in time', progress);
+    return;
+  }
 
   if (depth >= MAX_ATTEMPTS) {
-    log('[Cloudflare] Max retries reached. Moving on.');
-    await sendHeartbeat({
-      status: 'cloudflare_failed',
-      message: `Could not solve Cloudflare after ${MAX_ATTEMPTS} attempts`,
-      statsInc: { cloudflareFailures: 1 },
-      progress,
-    });
+    // Previously this returned and let the cycle continue against a page that
+    // was still challenged, which produced multi-hour cycles. Restart instead.
+    await requestScraperRestart(`${MAX_ATTEMPTS} attempts exhausted`, progress);
     return;
   }
 
@@ -167,6 +213,10 @@ async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null) 
   const botSettings = await getBotSettings(botId);
   const waitBeforeClick = botSettings.cloudflareWaitBeforeClick || 3000;
   const waitAfterClick  = botSettings.cloudflareWaitAfterClick  || 5000;
+  // Optional override if this field is ever added to bot settings.
+  if (botSettings.cloudflareHardTimeoutMs && depth === 0) {
+    hardDeadline = Date.now() + Number(botSettings.cloudflareHardTimeoutMs);
+  }
 
   // Minimum settle so we are not racing the page's own first paint.
   await wait(Math.min(waitBeforeClick, 2000));
@@ -174,7 +224,7 @@ async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null) 
   // Wait for the widget to actually exist and be sized. This is the fix for
   // clicking while the spinner is still showing. Budget grows with each retry.
   const widgetBudget = waitBeforeClick + depth * 4000;
-  const rect = await waitForWidget(win, widgetBudget);
+  const rect = await waitForWidget(win, widgetBudget, hardDeadline);
 
   win.focus();
 
@@ -193,7 +243,7 @@ async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null) 
     await runAhkClick();
   }
 
-  const cleared = await waitForChallengeCleared(win, waitAfterClick + 4000);
+  const cleared = await waitForChallengeCleared(win, waitAfterClick + 4000, hardDeadline);
   if (cleared) {
     log('[Cloudflare] Cleared after click.');
     await sendHeartbeat({ status: 'cloudflare_passed', message: 'Cloudflare Passed', progress });
@@ -201,7 +251,7 @@ async function solveCloudflareIfPresent(win, botId, depth = 0, progress = null) 
   }
 
   log('[Cloudflare] Still challenged, retrying.');
-  return await solveCloudflareIfPresent(win, botId, depth + 1, progress);
+  return await solveCloudflareIfPresent(win, botId, depth + 1, progress, hardDeadline);
 }
 
 // Pass coordinates to AHK as %1% and %2%. With no args the script falls back
