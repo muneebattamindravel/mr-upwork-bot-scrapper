@@ -130,12 +130,30 @@ async function isScraperRunning() {
 
   // PID looks gone. Before acting, check whether a tagged Electron is still
   // running under a different PID (helper exited, main re-exec'd, etc).
-  const existing = await findExistingScraperPid();
-  if (existing) {
-    if (existing !== botWindowPid) {
-      log(`[Supervisor] Re-adopting live scraper pid=${existing}`);
+  const mains = await findExistingScraperPid();
+
+  // More than one main process means zombies from a previous crash loop.
+  // Adopting one of those makes the supervisor believe a corpse is healthy,
+  // which is exactly how the bot sat dead for 66h while reporting "ok".
+  if (mains.length > 1) {
+    log(`[Supervisor] ${mains.length} tagged Electron processes found (zombies). Treating as DOWN so they get swept.`);
+    botWindowPid = null;
+    return false;
+  }
+
+  if (mains.length === 1) {
+    // Only adopt a process that is actually making progress. A tagged
+    // process whose last progress is ancient is a corpse, not a scraper.
+    const age = heartbeatAgeMs();
+    if (age > STUCK_AFTER_MS) {
+      log(`[Supervisor] Found pid=${mains[0]} but last progress was ${Math.round(age / 1000)}s ago. Not adopting a stalled process.`);
+      botWindowPid = null;
+      return false;
     }
-    botWindowPid = existing;
+    if (mains[0] !== botWindowPid) {
+      log(`[Supervisor] Re-adopting live scraper pid=${mains[0]}`);
+    }
+    botWindowPid = mains[0];
     return true;
   }
 
@@ -166,8 +184,8 @@ async function sweepOrphans() {
   await run(`wmic process where "CommandLine like '%--bot-tag=${BOT_TAG}%'" call terminate`);
 }
 
-// Find the MAIN tagged Electron process already running (the agent was
-// restarted while a scraper was up).
+// Return ALL main tagged Electron PIDs (helpers excluded). Normally zero or
+// one; more than one means zombies survived a previous crash loop.
 //
 // Electron is multi-process: the main process plus renderer, GPU and utility
 // helpers ALL inherit `--bot-tag` in their command line. Grabbing the first
@@ -198,10 +216,10 @@ function findExistingScraperPid() {
           candidates.push({ pid, isHelper: /--type=/.test(cmd) });
         }
 
-        const main = candidates.find((c) => !c.isHelper);
-        if (main) return resolve(main.pid);
-        // No clear main process found; do not adopt a helper.
-        resolve(null);
+        const mains = candidates.filter((c) => !c.isHelper).map((c) => c.pid);
+        // Return every main PID. More than one means leftovers from a previous
+        // crash loop, which the caller treats as a corrupt state.
+        resolve(mains);
       }
     );
   });
@@ -210,12 +228,25 @@ function findExistingScraperPid() {
 // On agent boot, reattach to a scraper that is already running rather than
 // spawning a duplicate.
 async function adoptExistingScraper() {
-  const existing = await findExistingScraperPid();
-  if (existing) {
-    botWindowPid  = existing;
-    lastStartedAt = Date.now();
-    log(`[Adopt] Reattached to existing scraper pid=${existing}`);
+  const mains = await findExistingScraperPid();
+  const age = heartbeatAgeMs();
+
+  if (mains.length > 1) {
+    log(`[Adopt] ${mains.length} tagged Electron processes found (zombies from a previous crash loop). Sweeping.`);
+    await sweepOrphans();
+    botWindowPid = null;
+  } else if (mains.length === 1 && age > STUCK_AFTER_MS) {
+    log(`[Adopt] Found pid=${mains[0]} but last progress was ${Math.round(age / 1000)}s ago. Stalled, sweeping instead of adopting.`);
+    await sweepOrphans();
+    botWindowPid = null;
+  } else if (mains.length === 1) {
+    botWindowPid = mains[0];
+    // Deliberately NOT setting lastStartedAt: the start grace exists to let a
+    // freshly spawned Electron boot. An adopted process is already running, so
+    // granting it grace would only delay the stuck watchdog.
+    log(`[Adopt] Reattached to existing scraper pid=${mains[0]} (last progress ${age === Infinity ? 'never' : Math.round(age / 1000) + 's'} ago)`);
   }
+
   log(`[Boot] desired=${readDesired()} scraperPid=${botWindowPid || 'none'}`);
 }
 
