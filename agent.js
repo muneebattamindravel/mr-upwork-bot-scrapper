@@ -30,6 +30,7 @@ const cors = require('cors');
 const { spawn, exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const dotenv = require('dotenv');
 const axios = require('axios');
 const https = require('https');
@@ -104,11 +105,26 @@ function writeDesired(desired) {
 function isPidAlive(pid) {
   return new Promise((resolve) => {
     if (!pid) return resolve(false);
+
+    // Cheap path: signal 0 does not actually signal, it just asks the kernel
+    // whether the pid exists. One syscall, no child process.
+    //
+    // This used to shell out to `tasklist` on every check. On a CPU-starved
+    // box that call was itself timing out at 15s, which is what filled the
+    // log with "PID check inconclusive" and left the supervisor blind.
+    try {
+      process.kill(pid, 0);
+      return resolve(true);
+    } catch (err) {
+      if (err.code === 'EPERM') return resolve(true);   // exists, not ours
+      if (err.code === 'ESRCH') return resolve(false);  // definitively gone
+      // Anything else is genuinely unclear, fall through to tasklist.
+    }
+
     exec(`tasklist /FI "PID eq ${pid}" /NH`, { timeout: 15000 }, (err, stdout) => {
       if (err) return resolve(null);                 // unknown, NOT dead
       const out = String(stdout || '');
       if (out.includes(String(pid))) return resolve(true);
-      // Only trust a negative when tasklist actually answered.
       if (/No tasks|INFO:/i.test(out)) return resolve(false);
       resolve(null);
     });
@@ -434,6 +450,15 @@ app.get('/health', async (req, res) => {
       autoRestartsLastHour: restartStamps.filter((t) => t > Date.now() - 3600000).length,
       maxRestartsPerHour: MAX_RESTARTS_PER_HOUR,
       socketConnected: !!socketRef.current?.connected,
+      host: {
+        freeMemMB:  Math.round(os.freemem() / 1048576),
+        totalMemMB: Math.round(os.totalmem() / 1048576),
+        // 1-minute load average per core. On Windows os.loadavg() returns
+        // zeroes, so treat a 0 here as "not reported" rather than idle.
+        loadAvg1:   Number(os.loadavg()[0].toFixed(2)),
+        cpus:       os.cpus().length,
+        uptimeHrs:  Math.round(os.uptime() / 360) / 10,
+      },
     },
   });
 });
