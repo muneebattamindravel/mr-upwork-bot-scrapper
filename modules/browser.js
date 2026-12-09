@@ -3,6 +3,74 @@ const fs = require('fs');
 const path = require('path');
 const { log } = require('./utils');
 
+// ── Resource blocking ────────────────────────────────────────────────────────
+// The scraper reads text out of the DOM. Images, fonts, media and analytics
+// are pure overhead: they cost bandwidth, memory and (worst on a 1 vCPU box)
+// CPU to decode and execute.
+//
+// Deliberately NOT blocked:
+//   stylesheet - the Cloudflare widget must lay out correctly, because we
+//                click it at real screen coordinates
+//   script     - Upwork renders job content client-side, and the Cloudflare
+//                challenge is entirely JS
+//   xhr/fetch  - that is where the job data arrives
+const BLOCKED_RESOURCE_TYPES = new Set(['image', 'media', 'font', 'object']);
+
+// Analytics, ads and session-replay. Session replay (hotjar, fullstory,
+// clarity) is especially expensive: it serialises the whole DOM continuously.
+const BLOCKED_HOST_PATTERNS = [
+  'google-analytics.com', 'googletagmanager.com', 'doubleclick.net',
+  'googlesyndication.com', 'googleadservices.com', 'adservice.google.',
+  'facebook.net', 'facebook.com/tr', 'connect.facebook',
+  'hotjar.com', 'fullstory.com', 'clarity.ms', 'mouseflow.com',
+  'segment.com', 'segment.io', 'mixpanel.com', 'amplitude.com',
+  'optimizely.com', 'launchdarkly.com', 'branch.io', 'appsflyer.com',
+  'sentry.io', 'bugsnag.com', 'newrelic.com', 'nr-data.net',
+  'datadoghq.com', 'quantserve.com', 'scorecardresearch.com',
+  'bing.com/bat', 'ads.linkedin.com', 'px.ads.linkedin.com',
+  'snap.licdn.com', 'tiktok.com/i18n/pixel', 'pinterest.com/ct',
+];
+
+// Must always load, even if a pattern above would otherwise match.
+const ALWAYS_ALLOW = [
+  'challenges.cloudflare.com',
+  'cdn-cgi',
+];
+
+function attachResourceBlocking(ses, label = '') {
+  let blocked = 0;
+  let allowed = 0;
+
+  ses.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
+    const url = details.url || '';
+
+    if (ALWAYS_ALLOW.some((a) => url.includes(a))) {
+      allowed++;
+      return callback({ cancel: false });
+    }
+    if (BLOCKED_RESOURCE_TYPES.has(details.resourceType)) {
+      blocked++;
+      return callback({ cancel: true });
+    }
+    if (BLOCKED_HOST_PATTERNS.some((h) => url.includes(h))) {
+      blocked++;
+      return callback({ cancel: true });
+    }
+    allowed++;
+    callback({ cancel: false });
+  });
+
+  // Periodic tally so the saving is visible without extra tooling.
+  setInterval(() => {
+    if (blocked + allowed === 0) return;
+    const pct = Math.round((blocked / (blocked + allowed)) * 100);
+    log(`[ResourceBlock${label}] ${blocked} blocked / ${allowed} allowed (${pct}% of requests dropped)`);
+    blocked = 0; allowed = 0;
+  }, 5 * 60 * 1000).unref?.();
+
+  log(`[ResourceBlock${label}] Active: images, media, fonts and analytics are blocked`);
+}
+
 async function createBrowserWindow(session, screen) {
 
   const ses = session.defaultSession;
@@ -51,6 +119,8 @@ async function createBrowserWindow(session, screen) {
     }
   });
 
+  attachResourceBlocking(ses, ':login');
+
   return win;
 }
 
@@ -96,10 +166,12 @@ async function createBrowserWindowNoLogin(session, screen) {
     }
   });
 
+  attachResourceBlocking(incognitoSession, '');
+
   await incognitoSession.clearCache();
   await incognitoSession.clearStorageData();
 
   return win;
 }
 
-module.exports = { createBrowserWindow, createBrowserWindowNoLogin };
+module.exports = { createBrowserWindow, createBrowserWindowNoLogin, attachResourceBlocking };

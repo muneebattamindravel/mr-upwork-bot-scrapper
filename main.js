@@ -15,6 +15,34 @@ app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-gpu');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-software-rasterizer');
+
+// ─── Low-memory tuning for a 1 vCPU / 1 GB burstable box ─────────────────────
+// Chromium assumes a desktop. On this instance its defaults exhaust RAM and
+// burn the CPU credits the box needs to stay responsive; once credits are
+// gone it is throttled to ~10% of a core and even `tasklist` takes 15s.
+//
+// Cap the V8 heap per renderer. With images and trackers blocked the DOM is
+// small, so 256MB is ample and prevents one bad page eating all of RAM.
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256');
+// One renderer. We only ever drive a single window.
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+app.commandLine.appendSwitch('process-per-site');
+// Bound the disk cache (default scales with free disk and competes for IO).
+app.commandLine.appendSwitch('disk-cache-size', String(32 * 1024 * 1024));
+app.commandLine.appendSwitch('media-cache-size', String(4 * 1024 * 1024));
+// Subsystems a scraper never uses, each of which costs memory and wakeups.
+app.commandLine.appendSwitch('disable-extensions');
+app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch('disable-component-update');
+app.commandLine.appendSwitch('disable-default-apps');
+app.commandLine.appendSwitch('disable-sync');
+app.commandLine.appendSwitch('disable-breakpad');
+app.commandLine.appendSwitch('no-first-run');
+app.commandLine.appendSwitch('no-default-browser-check');
+app.commandLine.appendSwitch('metrics-recording-only');
+app.commandLine.appendSwitch('mute-audio');
+app.commandLine.appendSwitch('disable-features',
+  'Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion');
 // ─────────────────────────────────────────────────────────────────────────────
 const { createBrowserWindow, createBrowserWindowNoLogin } = require('./modules/browser');
 const { solveCloudflareIfPresent } = require('./modules/cloudflareSolver');
@@ -23,6 +51,7 @@ const { scrapeJobDetail } = require('./modules/detailScraper');
 const { sendHeartbeat, startHeartbeatInterval } = require('./modules/heartbeat');
 const { /*isLoginPage,*/ shouldVisitJob, postJobToBackend, wait, log } = require('./modules/utils');
 const { getBotSettings } = require('./modules/botSettings');
+const guard = require('./modules/resourceGuard');
 
 // HTML dumps disabled — each capture pulls the full page HTML out of the
 // renderer (often megabytes per write) and saturates IO on the small EC2.
@@ -160,6 +189,10 @@ async function startCycle() {
       jobList = [];
       jobList.length = 0;
       cycleCount++;
+
+      // Sample CPU/clock so we can size the post-cycle idle from real duty.
+      const cycleCpuStart = guard.cpuSnapshot();
+      const cycleWallStart = Date.now();
 
       settings = await getBotSettings(botId);
 
@@ -506,6 +539,53 @@ async function startCycle() {
         const maxDelay = settings.cycleDelayMax ?? 20000;
         delay = minDelay + Math.floor(Math.random() * Math.max(0, maxDelay - minDelay));
         log(`[Cycle] ${totalScraped} new jobs — sleeping ${(delay / 1000).toFixed(1)}s before next cycle`);
+      }
+      // ──────────────────────────────────────────────────────────────────────
+
+      // ── Resource guard ────────────────────────────────────────────────────
+      // Burstable instances earn CPU credits only while idle. Running back to
+      // back at 10-20s delay drains them, the box gets throttled, and
+      // everything (page loads, Cloudflare, even tasklist) starts timing out.
+      // Size the idle from measured duty so the average stays sustainable.
+      const cycleMs  = Date.now() - cycleWallStart;
+      const busyFrac = guard.cpuBusyFraction(cycleCpuStart, guard.cpuSnapshot());
+      const mem      = guard.memorySnapshot();
+
+      log(`[ResourceGuard] cycle #${cycleCount} took ${(cycleMs / 1000).toFixed(0)}s · ${guard.describe(mem, busyFrac)}`);
+
+      const adaptiveIdle = guard.adaptiveIdleMs(cycleMs, busyFrac, {
+        cpuTargetPercent:  settings.cpuTargetPercent,
+        maxAdaptiveIdleMs: settings.maxAdaptiveIdleMs,
+      });
+      if (adaptiveIdle > delay) {
+        log(`[ResourceGuard] CPU duty ${Math.round(busyFrac * 100)}% is above target — extending idle ${(delay / 1000).toFixed(0)}s → ${(adaptiveIdle / 1000).toFixed(0)}s to let burst credits recover`);
+        delay = adaptiveIdle;
+      }
+
+      // Free what Chromium is holding before we sit idle.
+      try {
+        const ses = win?.webContents?.session;
+        if (ses) {
+          await ses.clearCache();
+          log('[ResourceGuard] Renderer cache cleared');
+        }
+      } catch (e) {
+        log('[ResourceGuard] Cache clear failed (non-fatal):', e.message);
+      }
+
+      // Recycle the whole process periodically. Chromium leaks steadily and a
+      // fresh process is the only reliable way to reclaim it. The agent
+      // supervisor restarts us, so exiting IS the recycle.
+      const recycleReason = guard.shouldRecycle(cycleCount, {
+        recycleAfterCycles:  settings.recycleAfterCycles,
+        recycleAfterMinutes: settings.recycleAfterMinutes,
+        recycleFreeMemMb:    settings.recycleFreeMemMb,
+        recycleRssMb:        settings.recycleRssMb,
+      });
+      if (recycleReason) {
+        guard.recycleNow(recycleReason, sendHeartbeat);
+        await wait(15000);   // recycleNow exits; this just parks the loop
+        return;
       }
       // ──────────────────────────────────────────────────────────────────────
 
