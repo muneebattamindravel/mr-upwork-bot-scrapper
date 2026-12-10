@@ -17,16 +17,20 @@ app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-software-rasterizer');
 
 // ─── Low-memory tuning for a 1 vCPU / 1 GB burstable box ─────────────────────
+// All of this is skipped when SCRAPER_OPTIMIZATIONS=off, so a bad flag can be
+// ruled out in one restart without a deploy.
+if (String(process.env.SCRAPER_OPTIMIZATIONS || '').toLowerCase() !== 'off') {
 // Chromium assumes a desktop. On this instance its defaults exhaust RAM and
 // burn the CPU credits the box needs to stay responsive; once credits are
 // gone it is throttled to ~10% of a core and even `tasklist` takes 15s.
 //
-// Cap the V8 heap per renderer. With images and trackers blocked the DOM is
-// small, so 256MB is ample and prevents one bad page eating all of RAM.
-app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256');
+// NOTE: a --max-old-space-size=256 cap was tried here and removed. Upwork is
+// a heavy React SPA and a renderer that hits the cap dies, which presents as
+// a blank page. The memory saving was marginal next to blocking images, so it
+// is not worth the failure mode.
+//
 // One renderer. We only ever drive a single window.
 app.commandLine.appendSwitch('renderer-process-limit', '1');
-app.commandLine.appendSwitch('process-per-site');
 // Bound the disk cache (default scales with free disk and competes for IO).
 app.commandLine.appendSwitch('disk-cache-size', String(32 * 1024 * 1024));
 app.commandLine.appendSwitch('media-cache-size', String(4 * 1024 * 1024));
@@ -43,6 +47,9 @@ app.commandLine.appendSwitch('metrics-recording-only');
 app.commandLine.appendSwitch('mute-audio');
 app.commandLine.appendSwitch('disable-features',
   'Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion');
+} else {
+  console.log('[Optimizations] DISABLED via SCRAPER_OPTIMIZATIONS=off');
+}
 // ─────────────────────────────────────────────────────────────────────────────
 const { createBrowserWindow, createBrowserWindowNoLogin } = require('./modules/browser');
 const { solveCloudflareIfPresent } = require('./modules/cloudflareSolver');
@@ -118,6 +125,73 @@ async function waitForPageLoad(win, timeout = 8000) {
       resolve();
     });
   });
+}
+
+// ─── Blank-page guard ────────────────────────────────────────────────────────
+// A page can "load" (title set, readyState complete) and still render nothing:
+// a renderer OOM, a blocked render-gating script, or an invisible body. That
+// presents as a blank white window and, before this check existed, the cycle
+// carried on against it and found nothing, over and over.
+//
+// Returns { blank, textLen, bodyHidden, title }.
+async function inspectPageRender(win) {
+  try {
+    return await execJS(win, `
+      (() => {
+        const b = document.body;
+        if (!b) return { blank: true, textLen: 0, bodyHidden: false, title: document.title || '', reason: 'no body' };
+        const txt = (b.innerText || '').trim();
+        const cs = getComputedStyle(b);
+        // Anti-flicker snippets hide the body until their script loads. If that
+        // script is blocked or fails, the page stays invisible forever.
+        const hidden = cs.visibility === 'hidden'
+                    || cs.display === 'none'
+                    || parseFloat(cs.opacity || '1') < 0.1;
+        return {
+          blank: txt.length < 200 || hidden,
+          textLen: txt.length,
+          bodyHidden: hidden,
+          title: document.title || '',
+          reason: hidden ? 'body hidden by CSS' : (txt.length < 200 ? 'almost no text' : '')
+        };
+      })()
+    `, 5000);
+  } catch (err) {
+    return { blank: true, textLen: 0, bodyHidden: false, title: '', reason: 'execJS failed: ' + err.message };
+  }
+}
+
+// Count consecutive blank feed renders. A single blank page can be a hiccup;
+// several in a row means the browser is in a bad state and only a fresh
+// process will clear it.
+let consecutiveBlankPages = 0;
+const MAX_CONSECUTIVE_BLANK = Number(process.env.MAX_CONSECUTIVE_BLANK || 3);
+
+async function guardAgainstBlankPage(win, context) {
+  const r = await inspectPageRender(win);
+  if (!r.blank) {
+    consecutiveBlankPages = 0;
+    return true;
+  }
+
+  consecutiveBlankPages++;
+  log(`[BlankGuard] ${context} rendered blank (${r.reason}; text=${r.textLen} chars, hidden=${r.bodyHidden}, title="${r.title}") [${consecutiveBlankPages}/${MAX_CONSECUTIVE_BLANK}]`);
+
+  if (r.bodyHidden) {
+    // Strong signal that a render-gating third-party script did not load.
+    log('[BlankGuard] Body is hidden by CSS. A render-gating script (anti-flicker / feature flags) probably failed to load. Consider SCRAPER_OPTIMIZATIONS=off to rule out request blocking.');
+  }
+
+  if (consecutiveBlankPages >= MAX_CONSECUTIVE_BLANK) {
+    log('[BlankGuard] Too many blank renders in a row — recycling the browser process.');
+    await sendHeartbeat({
+      status: 'job_load_failed',
+      message: `Blank page x${consecutiveBlankPages} (${r.reason}) — recycling scraper`,
+    }).catch(() => {});
+    guard.recycleNow(`blank page x${consecutiveBlankPages}: ${r.reason}`, sendHeartbeat);
+    await wait(20000);
+  }
+  return false;
 }
 
 // ─── Wait for Upwork SPA to render job description ───────────────────────────
@@ -347,6 +421,9 @@ async function startCycle() {
 
           // Extract links directly (same logic as feedScraper.js)
           const existingUrls = new Set(jobList.map(j => j.url));
+          // Verify the feed actually rendered before trying to scrape it.
+          await guardAgainstBlankPage(win, 'Feed page');
+
           const pageJobs = await execJS(win, `
             Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
               .filter(a => {

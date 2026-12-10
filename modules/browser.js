@@ -18,13 +18,20 @@ const BLOCKED_RESOURCE_TYPES = new Set(['image', 'media', 'font', 'object']);
 
 // Analytics, ads and session-replay. Session replay (hotjar, fullstory,
 // clarity) is especially expensive: it serialises the whole DOM continuously.
+//
+// DELIBERATELY NOT LISTED, learned the hard way: optimizely and launchdarkly.
+// Optimizely ships an anti-flicker snippet that hides the page (body opacity 0)
+// until its script loads and then reveals it. Blocking the script leaves the
+// page hidden forever, which presents as a blank white window with a correct
+// title. LaunchDarkly is feature flags, which SPAs often await before they
+// render. Never block anything that can gate rendering; only block things that
+// purely observe.
 const BLOCKED_HOST_PATTERNS = [
   'google-analytics.com', 'googletagmanager.com', 'doubleclick.net',
   'googlesyndication.com', 'googleadservices.com', 'adservice.google.',
   'facebook.net', 'facebook.com/tr', 'connect.facebook',
   'hotjar.com', 'fullstory.com', 'clarity.ms', 'mouseflow.com',
   'segment.com', 'segment.io', 'mixpanel.com', 'amplitude.com',
-  'optimizely.com', 'launchdarkly.com', 'branch.io', 'appsflyer.com',
   'sentry.io', 'bugsnag.com', 'newrelic.com', 'nr-data.net',
   'datadoghq.com', 'quantserve.com', 'scorecardresearch.com',
   'bing.com/bat', 'ads.linkedin.com', 'px.ads.linkedin.com',
@@ -38,6 +45,13 @@ const ALWAYS_ALLOW = [
 ];
 
 function attachResourceBlocking(ses, label = '') {
+  // Kill switch: set SCRAPER_OPTIMIZATIONS=off and restart to disable all
+  // blocking without a code change or deploy.
+  if (String(process.env.SCRAPER_OPTIMIZATIONS || '').toLowerCase() === 'off') {
+    log(`[ResourceBlock${label}] DISABLED via SCRAPER_OPTIMIZATIONS=off`);
+    return;
+  }
+
   let blocked = 0;
   let allowed = 0;
 
